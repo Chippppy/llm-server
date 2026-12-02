@@ -19,7 +19,7 @@ llm-server runs local AI models on Linux with llama.cpp (`llama-server`) and let
 
 You need:
 
-- Linux with systemd and sudo 1.9.10 or later
+- Linux with systemd and sudo 1.9.10 or later. The installer does not work with `sudo-rs`, the default on Ubuntu 26.04
 - Rust 1.89 or later, installed with [rustup](https://rustup.rs/), and a C compiler
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) built so that you have a `llama-server` binary
 - a model file in GGUF format
