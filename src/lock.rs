@@ -84,15 +84,19 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
 
+    // `libc::open` needs a NUL-terminated C string. `OsStr::as_bytes` has no
+    // trailing NUL, so pass a terminated copy — reading past the end of the
+    // `as_bytes` slice would name the file with whatever bytes the allocator
+    // happens to hold after it (a path-based `stat` on the intended name
+    // would then fail with `ENOENT` even though the file is open and locked).
+    // An interior NUL can't occur in our paths (validated elsewhere), but
+    // treat it as a real error rather than silently truncating.
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("Lock file path {} contains a NUL byte", path.display()))?;
+
     // O_NOFOLLOW: refuse symlinks; 0o600: owner-only, independent of umask.
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW;
-    let fd = unsafe {
-        libc::open(
-            path.as_os_str().as_bytes().as_ptr() as *const libc::c_char,
-            flags,
-            0o600,
-        )
-    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags, 0o600) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!(

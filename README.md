@@ -1,24 +1,71 @@
 # llm-server
 
-Run and swap multiple local llama.cpp servers (`llama-server`), each with its own model, launch flags, and port. The project provides:
+[![CI](https://github.com/Chippppy/llm-server/actions/workflows/ci.yml/badge.svg)](https://github.com/Chippppy/llm-server/actions/workflows/ci.yml)
 
-- `llm-server-ctl` — CLI for status/health, start/stop, and exclusive model swapping
-- systemd **template units** (`llm-server@<name>.service`) — one instance per setup
-- an egui GUI (`llm-server-indicator --gui`)
-- a Waybar module rendering aggregate status
+## What it does
 
-## Sample setup templates
+llm-server runs local AI models on Linux with llama.cpp (`llama-server`) and lets you switch between them. Each model has its own settings file, and each runs as a systemd service.
 
-The repo ships two fully commented templates in `setups/` that cover the entire spec schema with placeholder paths and per-model tuned flag defaults:
+- `llm-server-ctl` is a command line tool to check, start, stop and swap models
+- systemd template units (`llm-server@<name>.service`) run one instance per setup
+- an egui window (`llm-server-indicator --gui`) does the same with buttons and shows logs
+- a Waybar module shows the current status
 
-| Template | Example model | Port | Notable tuned flags |
+## Demo
+
+![Listing the configured models, starting one, checking its status and stopping it with llm-server-ctl](docs/assets/llm-server-demo.gif)
+
+## Quick start
+
+You need:
+
+- Linux with systemd and sudo 1.9.10 or later
+- Rust 1.89 or later, installed with [rustup](https://rustup.rs/), and a C compiler
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) built so that you have a `llama-server` binary
+- a model file in GGUF format
+
+1. Clone and install. The installer uses sudo, so read [Installation](#installation) and [Security notes](#security-notes) first.
+
+   ```bash
+   git clone https://github.com/Chippppy/llm-server
+   cd llm-server
+   ./scripts/install.sh
+   ```
+
+2. Copy a template and open it:
+
+   ```bash
+   cp setups/qwen.template.toml ~/.config/llm-server-indicator/setups/qwen.toml
+   nano ~/.config/llm-server-indicator/setups/qwen.toml
+   ```
+
+3. Set `binary` to your `llama-server` and `main` to your model file. If you have no draft model, delete the `draft`, `spec_type`, `spec_draft_n_max` and `ngld` lines. Check that `ctx_size` and the other flags suit your model and graphics card.
+
+4. Start the model, check it, then stop it:
+
+   ```bash
+   llm-server-ctl activate --service qwen
+   llm-server-ctl status
+   llm-server-ctl stop --all
+   ```
+
+The default config also lists a `muse` service. It stays inactive until you create `muse.toml` and start it.
+
+## Supported models
+
+llm-server passes your settings to `llama-server`, so which models work depends on your llama.cpp build. The repo includes three templates:
+
+| Template | Model | Port | Notable flags |
 |---|---|---|---|
 | `setups/muse.template.toml` | Muse-Glimmer 30B (`Q4_K_M` + DFlash draft) | 8080 | `temp`/`top_p`/`top_k` sampling |
 | `setups/qwen.template.toml` | Qwen 3.8 27B (`Q6_K` + DFlash2 draft) | 8080 | `q8_0` KV cache, medium reasoning effort |
+| `setups/qwen35-3d-coder.template.toml` | [Qwen3.5 4B GLB 3D Coder](https://huggingface.co/ccore/Qwen3.5-4B-GLB-3D-Coder) (`Q8_0`) | 8080 | no draft model |
 
-They are **starting points, not ready-to-run specs** — copy one to `~/.config/llm-server-indicator/setups/<name>.toml` and fill in your real paths before use. `llm-server-ctl run` deliberately ignores `*.template.toml` files so an unfilled template can never be launched.
+The templates have placeholder paths, so copy one to `~/.config/llm-server-indicator/setups/<name>.toml` and fill in your own. `llm-server-ctl run` ignores `*.template.toml` files so an unfilled template is never launched.
 
-If you install both samples as-is, they land on the same port in the same `group` (`default`), which makes them **exclusive**: activating one stops the other first — a sensible default when two large models can't sit in VRAM at once. Give each of your own setups its own port and group to run them in parallel.
+`config.toml` has entries for `muse` and `qwen`. To use the third template, add a service for it as described in [Adding a new model](#adding-a-new-model--setup).
+
+Services on the same port in the same `group` are exclusive: activating one stops the other first, which helps when two large models can't fit in graphics memory at once. To run setups at the same time, give each its own port and group.
 
 ## Architecture
 
@@ -102,7 +149,7 @@ group = "default"                           # exclusive swap group (default: "de
 
 Services sharing a `group` are swapped exclusively by `activate`. If the user config is absent, the repo's `config/default.toml` is used as a fallback (the installer copies it for you).
 
-### Setup specs — `~/.config/llm-server-indicator/setups/<name>.toml`
+### Example config — `~/.config/llm-server-indicator/setups/<name>.toml`
 
 One TOML per setup. Before `exec()`-ing, `run` validates the spec (binary exists and is executable, model files exist, port ≠ 0, `draft` requires `spec_type`, `spec_draft_n_max` requires `draft`) and pre-flights that the port is not already bound. An example based on `setups/qwen.template.toml` (placeholder paths):
 
@@ -240,3 +287,7 @@ scripts/test_install_dry_run.sh     # asserts install.sh dry-run output
 ```
 
 Integration tests are hermetic: they point `XDG_CONFIG_HOME` at a temporary fixture so a machine's real config can't leak into the tests.
+
+## Licence
+
+[MIT](LICENSE)
