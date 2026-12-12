@@ -540,9 +540,20 @@ pub fn kv_bytes_per_token(info: &GgufInfo, k_bytes: f64, v_bytes: f64) -> Option
 
     // Loop expansion: core [start, end) runs `count` times, each extra pass
     // backed by a copy that reuses the physical layer's weights and params.
+    // GGUF metadata is untrusted input: reject implausible values before they
+    // size a loop or overflow the arithmetic below.
+    const MAX_BLOCKS: u64 = 4096;
+    const MAX_LOOPS: u64 = 1024;
+    if n_phys > MAX_BLOCKS {
+        return None;
+    }
     let (n_slot, core) = match (info.loop_count, info.loop_start, info.loop_end) {
         (Some(count), Some(start), Some(end)) if count >= 2 && start < end && end <= n_phys => {
-            (n_phys + (count - 1) * (end - start), Some((start, end)))
+            if count > MAX_LOOPS {
+                return None;
+            }
+            let extra = (count - 1).checked_mul(end - start)?;
+            (n_phys.checked_add(extra)?, Some((start, end)))
         }
         _ => (n_phys, None),
     };
@@ -556,7 +567,7 @@ pub fn kv_bytes_per_token(info: &GgufInfo, k_bytes: f64, v_bytes: f64) -> Option
         if !slot_grows(info, p) {
             continue;
         }
-        total += slot_kv_bytes(info, p, k_bytes, v_bytes)?;
+        total = total.checked_add(slot_kv_bytes(info, p, k_bytes, v_bytes)?)?;
     }
     Some(total)
 }

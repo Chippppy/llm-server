@@ -5,10 +5,16 @@
 # restart qwen-unc.
 set -u -o pipefail
 
-RESULT=/tmp/inkling-calibrate-result.txt
+# Private (0700) work dir instead of predictable world-writable /tmp paths.
+umask 077
+WORK="${XDG_STATE_HOME:-$HOME/.local/state}/llm-server-indicator/calibrate"
+mkdir -p -- "$WORK" && chmod 700 -- "$WORK" || { echo "cannot create $WORK" >&2; exit 1; }
+RESULT="$WORK/result.txt"
+DONE="$WORK/done"
 QWEN_RESTARTED=0
-rm -f /tmp/inkling-calibrate-done
+rm -f -- "$DONE" "$WORK"/calib-*
 : > "$RESULT"
+echo "calibration work dir: $WORK"
 log() { echo "$*" | tee -a "$RESULT"; }
 
 ensure_qwen() {
@@ -72,7 +78,7 @@ measure() {
     sleep 2
   done
   log "  [$1] llama-server GPU memory: ${best} MiB ($line)"
-  echo "$best" > "/tmp/calib-$1"
+  echo "$best" > "$WORK/calib-$1"
 }
 
 if [ "$U" -lt 1000 ]; then
@@ -118,5 +124,5 @@ else
 fi
 
 log "=== calibration end $(date) ==="
-log "  data: $(for f in /tmp/calib-*; do echo "$f=$(cat $f)"; done)"
-touch /tmp/inkling-calibrate-done
+log "  data: $(for f in "$WORK"/calib-*; do [ -f "$f" ] && echo "$(basename -- "$f")=$(cat -- "$f")"; done)"
+touch -- "$DONE"
