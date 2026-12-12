@@ -49,6 +49,29 @@ pub struct FlagsSpec {
     pub flash_attention: Option<bool>,
     #[serde(default)]
     pub ctx_size: Option<u32>,
+    /// Parallel slots (llama-server `--parallel` / `-np`). Unset lets the
+    /// server decide — this build's server auto-selects 4 slots with a
+    /// unified KV pool (4× the `-c` KV cost); `1` gives a single pool of
+    /// the full `-c`.
+    #[serde(default)]
+    pub parallel: Option<u32>,
+    /// Calibrated fixed VRAM (MiB) consumed by the model's compute/
+    /// activation buffers and the CUDA context — the part of a real run
+    /// that weights + KV never account for and that does not grow with the
+    /// context size. Dense models need only a little; MoE models can need
+    /// several GiB. Measured against a real run (nvidia-smi); see
+    /// inkling-calibrate.sh. Unset = 0.
+    #[serde(default)]
+    pub compute_reserve_mib: Option<u64>,
+    /// Calibrated effective KV cost in bytes per token, replacing the value
+    /// derived from the main model file. Needed when a spec-decode (draft)
+    /// model runs alongside: its context scales with `-c` too, and the
+    /// main file's KV math can't see it. Together with
+    /// `compute_reserve_mib`, fit the two points from inkling-calibrate.sh:
+    /// bytes_per_token = ΔGPU / Δctx, reserve = GPU − weights − ctx × bytes.
+    /// Unset = derive from the main GGUF (no draft overhead).
+    #[serde(default)]
+    pub kv_bytes_per_token: Option<u64>,
     #[serde(default)]
     pub jinja: Option<bool>,
     #[serde(default)]
@@ -210,6 +233,9 @@ pub fn validate_spec(spec: &SetupSpec) -> Result<(), String> {
     if spec.server.port == 0 {
         return Err("server.port must not be 0".into());
     }
+    if spec.flags.parallel == Some(0) {
+        return Err("flags.parallel must be >= 1".into());
+    }
     // TOML accepts nan/inf; llama-server rejects them at startup, so catch
     // them here with an actionable message instead of a restart loop.
     for (name, value) in [
@@ -311,6 +337,12 @@ pub fn build_argv(spec: &SetupSpec) -> Vec<String> {
     argv.push("--port".into());
     argv.push(spec.server.port.to_string());
     argv.extend(spec.flags.extra_args.iter().cloned());
+    // Emitted after extra_args so it wins over any stray -np/--parallel
+    // pair in there (last occurrence wins in llama.cpp).
+    if let Some(n) = spec.flags.parallel {
+        argv.push("--parallel".into());
+        argv.push(n.to_string());
+    }
     argv
 }
 
@@ -633,6 +665,46 @@ main = "{}"
             flags_toml
         ));
         (spec, dir)
+    }
+
+    #[test]
+    fn test_validate_spec_rejects_parallel_zero() {
+        let (spec, _dir) = runnable_spec_with("\n[flags]\nparallel = 0\n");
+        let err = validate_spec(&spec).unwrap_err();
+        assert!(err.contains("flags.parallel"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_build_argv_parallel_field() {
+        let (mut spec, _dir) = runnable_spec_with("");
+        spec.flags.parallel = Some(1);
+        let argv = build_argv(&spec);
+        assert_eq!(
+            argv.iter().rev().take(2).collect::<Vec<_>>(),
+            vec![&"1".to_string(), &"--parallel".to_string()],
+            "parallel must be emitted last (after extra_args): {argv:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_argv_parallel_field_wins_over_extra_args() {
+        // The field is emitted after extra_args, so it overrides a stray
+        // -np pair there (last occurrence wins in llama.cpp).
+        let (mut spec, _dir) = runnable_spec_with("\n[flags]\nextra_args = [\"-np\", \"4\"]\n");
+        spec.flags.parallel = Some(1);
+        let argv = build_argv(&spec);
+        let np_pos = argv
+            .iter()
+            .position(|a| a == "-np")
+            .expect("-np in extra_args");
+        let par_pos = argv
+            .iter()
+            .position(|a| a == "--parallel")
+            .expect("--parallel from the field");
+        assert!(
+            par_pos > np_pos,
+            "--parallel must come after the extra_args -np: {argv:?}"
+        );
     }
 
     #[test]

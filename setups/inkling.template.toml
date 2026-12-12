@@ -1,0 +1,83 @@
+# Thinking Machines Inkling 2 Mini setup template.
+#
+# This is a TEMPLATE, not a ready-to-run spec. Copy it to
+#   ~/.config/llm-server-indicator/setups/inkling.toml
+# and replace the /path/to/... placeholders with your real paths.
+# Files named *.template.toml are ignored by `llm-server-ctl run`.
+#
+# Inkling 2 Mini is a 26.4B looped MoE (5.4B effective active) with the
+# `inkling2_loop` architecture. It needs a recent llama.cpp:
+# mainline builds from b12611 on (PR #32694/#32704) for the model itself,
+# and PR #32218 (inkling2-dspark) for DSpark speculative decoding.
+# Use the unsloth "Mainline_Support" GGUFs (rename .gguf_file to .gguf),
+# not the root-layout files (those are for Unsloth Studio / prebuilts).
+#
+# The flag values below are the recommended defaults from the model card
+# and unsloth's run guide.
+
+[server]
+# Path to the llama-server binary (required)
+binary = "/path/to/llama.cpp/build/bin/llama-server"
+# Host to bind (default: "127.0.0.1")
+host = "127.0.0.1"
+# Port (required; must not already be bound)
+port = 8080
+
+[model]
+# Main model file (required) — UD-Q4_K_M is a good default on a 32 GB GPU
+main = "/path/to/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf"
+# DSpark drafter (optional — omit when unused; use the Mainline_Support drafter)
+draft = "/path/to/models/inkling-2-mini/dspark-Inkling-2-Mini-Q8_0.gguf"
+# Speculation type (required when draft is set)
+spec_type = "draft-dspark"
+# Max speculative draft tokens (5 was fastest in unsloth's greedy tests; 2 can be slower than no drafter)
+spec_draft_n_max = 5
+
+[flags]
+# GPU layers for the main model (llama.cpp default: 0)
+ngl = 99
+# GPU layers for the draft model (llama.cpp default: 0)
+ngld = 99
+# Context size (the model supports up to 1M). On a 32 GB card with the
+# DSpark drafter, ~80K is the measured safe maximum with the GPU otherwise
+# idle (see the calibration fields below); the GUI slider caps the offer at
+# the calibrated max.
+ctx_size = 80000
+# Parallel slots. UNSET = the server's auto default: 4 unified slots, which
+# allocates 4x the -c KV cache — on a 32 GB box that caps Inkling around
+# 90K context. For single-use long context, set 1 (one pool of the full -c).
+# Can also be set per start: llm-server-ctl start --service inkling --parallel 1
+#parallel = 1
+# Flash attention (llama.cpp default: off)
+flash_attention = true
+# Emit --jinja so the model's chat template handles message rendering (llama.cpp default: off)
+jinja = true
+# Recommended sampling: temperature 1.0, no truncation
+temp = 1.0
+top_p = 1.0
+# Top-k 0 = disabled (llama.cpp default: 40)
+top_k = 0
+# Image support (optional) — the F16 mmproj from the same repo
+#extra_args = ["--mmproj", "/path/to/models/inkling-2-mini/mmproj-F16.gguf"]
+# KV cache types (llama.cpp default: f16) — not tuned for this model
+#cache_type_k = "q8_0"
+#cache_type_v = "q8_0"
+# Extra arguments appended verbatim to the llama-server command line
+extra_args = []
+# --- VRAM calibration (32 GB RTX 5090, this exact main + draft pair) ---
+# Measured by inkling-calibrate.sh: the model was run at two context sizes
+# with nothing else on the GPU; nvidia-smi totals minus weights give:
+#   ctx 32768 -> 22,850 MiB total
+#   ctx 65536 -> 27,170 MiB total
+# Split that into a fixed part and a per-token part:
+#   bytes_per_token = Δtotal / Δctx = (27170-22850) MiB / 32768 = 138,240 B
+#   fixed reserve   = 22,850 - 16,933 (weights) - 32768 × 138,240 / 2^20
+#                   ≈ 1,597 MiB (CUDA context + MoE compute/activation)
+# The per-token cost is ~4.2x the main file's own KV (32,768 B/token) —
+# the DSpark draft context grows with -c too and the main file's KV math
+# can't see it. Set both below so the GUI/CLI slider only offers context
+# sizes that will actually start (~80K max with the GPU idle). Re-run the
+# calibration script if the draft model or quant changes; omit both fields
+# for models without a drafter.
+compute_reserve_mib = 1600
+kv_bytes_per_token = 138240

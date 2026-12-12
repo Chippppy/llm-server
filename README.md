@@ -116,6 +116,7 @@ llm-server-ctl status --all                  # table of every setup
 llm-server-ctl activate --service qwen       # stops muse if running, starts qwen, waits for healthy
 llm-server-ctl stop --all                    # pause everything
 llm-server-ctl start --service muse --wait --timeout 300
+llm-server-ctl start --service inkling --parallel 1  # single KV pool (persists flags.parallel)
 llm-server-ctl status --service qwen --json  # single-service JSON
 ```
 
@@ -129,10 +130,12 @@ llm-server-ctl status --service qwen --json  # single-service JSON
 - **Context slider** (per service, template units only) — edits `flags.ctx_size` in `setups/<name>.toml` as you drag (comments and the rest of the file are preserved). Minimum is `6400`. The maximum is estimated from what fits in the GPU:
 
   ```
-  max_ctx = (free_VRAM − 1 GiB safety − weights_on_GPU) ÷ KV_bytes_per_token
+  max_ctx = (free_VRAM − 2 GiB safety − weights_on_GPU) × 0.9
+            ÷ (KV_bytes_per_token × kv_slots)
   ```
 
-  `KV_bytes_per_token` comes from the model's GGUF metadata (full-attention layer count × KV heads × head size × `cache_type_k`/`v`), so hybrid models where only some layers keep a KV cache are estimated correctly. If `nvidia-smi` or the GGUF can't be read, the slider falls back to a generic `6400…131072` range with a note. The slider is **locked while the service is running** (the value only takes effect on the next start). Service state, the "GPU free" readout, and the slider estimate refresh automatically every 2 s — a stopped model frees its VRAM a few seconds after the state change, so the max keeps tracking it; the **Refresh** button in the header forces an immediate refresh. The VRAM/estimate work runs on a background thread (model GGUF headers are parsed once and cached by file mtime), so polling never blocks the window.
+  `KV_bytes_per_token` comes from the model's GGUF metadata (full-attention layer count × KV heads × head size × `cache_type_k`/`v`), so hybrid models where only some layers keep a KV cache are estimated correctly. `weights_on_GPU` includes the draft model and any `--mmproj` projector. `kv_slots` is the parallel-slot multiplier: this llama.cpp build's server auto-selects `n_parallel = 4` with a unified KV pool when `-np` is not given, so a bare `-c N` allocates 4 × N tokens of KV — the estimate accounts for that (and for `-np`/`--parallel` in `flags.parallel` or `extra_args`). The 2 GiB safety margin and the 10% derate are calibrated on this machine (CUDA context, compute buffers, the draft context, `n_ctx` padding). If `nvidia-smi` or the GGUF can't be read, the slider falls back to a generic `6400…131072` range with a note.
+- **Parallel slider** (per service, template units only) — edits `flags.parallel` in the setup file as you drag (1–64, same comment-preserving in-place edit as the context slider). The readout shows the *effective* value: when the field is unset the build's auto default applies (4 unified slots → 4× the `-c` KV cost), which is why the hint `auto = 4 slots, 4× KV` appears until you drag it. Setting `parallel = 1` gives a single pool of the full `-c` — the right choice for a single-user box that wants long context. The slider is locked while the service is running, same as the context slider. The slider is **locked while the service is running** (the value only takes effect on the next start). Service state, the "GPU free" readout, and the slider estimate refresh automatically every 2 s — a stopped model frees its VRAM a few seconds after the state change, so the max keeps tracking it; the **Refresh** button in the header forces an immediate refresh. The VRAM/estimate work runs on a background thread (model GGUF headers are parsed once and cached by file mtime), so polling never blocks the window.
 - **Log panel** — resizable bottom panel inside the window (not a popout): pick a service, `Refresh`, and a monospace view of the last 200 `journalctl` lines, auto-scrolled to the newest line.
 
 ## Configuration
@@ -173,7 +176,8 @@ flash_attention = true
 jinja = true
 cache_type_k = "q8_0"
 cache_type_v = "q8_0"
-extra_args = ["-np", "1", "--no-reasoning-preserve", "--chat-template-kwargs", "{\"reasoning_effort\":\"medium\"}"]
+parallel = 1
+extra_args = ["--no-reasoning-preserve", "--chat-template-kwargs", "{\"reasoning_effort\":\"medium\"}"]
 ```
 
 Supported fields:
@@ -189,6 +193,7 @@ Supported fields:
 | | `spec_draft_n_max` | no (needs `draft`) | `--spec-draft-n-max` |
 | `[flags]` | `ngl` / `ngld` | no | `-ngl` / `-ngld` |
 | | `ctx_size` | no | `-c` |
+| | `parallel` | no (≥ 1; unset = server auto, 4 unified slots in this build) | `--parallel` (emitted after `extra_args`, so it wins over any `-np` there) |
 | | `flash_attention` | no (`true`/`false`) | `-fa on` / `-fa off` |
 | | `jinja` | no (emitted when `true`) | `--jinja` |
 | | `temp` / `top_p` / `top_k` | no | `--temp` / `--top-p` / `--top-k` |

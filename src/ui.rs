@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use egui::{Color32, Context, RichText, Ui};
+use egui::text::LayoutJob;
+use egui::{Color32, Context, FontId, RichText, Sense, Ui};
 use once_cell::sync::Lazy;
 
 use crate::config::{ServiceConfig, load_config};
@@ -44,6 +45,15 @@ struct ServiceInfo {
     setup_name: Option<String>,
     /// Currently configured `ctx_size` from the setup file.
     ctx_value: Option<u32>,
+    /// Currently configured `parallel` from the setup file; `None` means
+    /// the server's auto default (this build: 4 unified slots, 4× KV cost).
+    parallel_value: Option<u32>,
+    /// Live slider values, persisted across frames. The sliders bind to
+    /// these instead of per-frame locals so the save-on-release cannot be
+    /// missed when the release frame still counts as a drag (a local
+    /// `val` would snap back to the saved value before it ever saved).
+    ctx_live: u32,
+    parallel_live: u32,
     /// VRAM-derived maximum context, refreshed on load and on state changes.
     ctx_estimate: Option<vram::CtxEstimate>,
     /// Non-fatal note about the estimate (setup file problem, fallback).
@@ -53,34 +63,49 @@ struct ServiceInfo {
     port: Option<u16>,
 }
 
-/// Result of one background VRAM/estimate refresh, delivered to the UI
-/// thread via an mpsc channel (never blocking).
-struct EstimatesBatch {
+/// Laid-out log text, cached so the journal panel doesn't re-run egui's
+/// text layout (~200 monospace lines) on every frame. Keyed on (unit,
+/// text, wrap width): any change re-lays-out once.
+struct LogGalley {
+    unit: String,
+    text: String,
+    width: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+/// Result of one background poll cycle (service states + free VRAM +
+/// context estimates), delivered to the UI thread via an mpsc channel
+/// (never blocking).
+struct PollBatch {
+    /// One entry per configured service (config order): (name, state, healthy).
+    states: Vec<(String, ServiceState, bool)>,
+    /// Free GPU VRAM from this cycle.
     free: Option<u64>,
     /// One entry per service that has a setup file, keyed by setup name.
-    results: Vec<(String, Result<vram::CtxEstimate, String>)>,
+    estimates: Vec<(String, Result<vram::CtxEstimate, String>)>,
 }
 
 struct App {
     services: Vec<ServiceInfo>,
-    last_poll: Instant,
     confirm_action: Option<ConfirmAction>,
     pending_action: Option<ConfirmAction>,
     selected_log_service: Option<String>,
     /// Last failed action's error, shown above the service list (cleared on
     /// the next successful action).
     last_error: Option<String>,
-    /// Free GPU VRAM (GiB display helper) from the last estimate refresh.
+    /// Free GPU VRAM (GiB display helper) from the last poll batch.
     gpu_free_mib: Option<u64>,
-    /// In-flight VRAM/estimate refresh results, applied on the next frame.
-    estimates_rx: std::sync::mpsc::Receiver<EstimatesBatch>,
-    /// True while a background estimate refresh is running (prevents
-    /// pile-up of threads when Refresh is mashed).
-    estimating: bool,
+    /// Finished background poll cycles, applied on the next frame.
+    poll_rx: std::sync::mpsc::Receiver<PollBatch>,
+    /// Wakes the poller early (Refresh button, a saved slider value). Can
+    /// only fail once the GUI is dropped — always ignored.
+    poll_trigger_tx: std::sync::mpsc::Sender<()>,
     /// Parallel mode: starting a service does not stop the other running
     /// services of its group (default: exclusive group swap, the VRAM-safe
     /// behavior). Per-session: a new GUI starts in exclusive mode.
     parallel: bool,
+    /// Cached laid-out journal for the log panel (see [`LogGalley`]).
+    log_galley: Option<LogGalley>,
 }
 
 impl App {
@@ -89,52 +114,64 @@ impl App {
         let mut services = Vec::new();
         for (name, svc_cfg) in cfg.services {
             let controller = ServiceController::new(svc_cfg.clone(), None);
-            let (state, healthy) = controller.combined_state();
-            let (setup_name, ctx_value, ctx_note, port) =
+            let (setup_name, ctx_value, parallel_value, ctx_note, port) =
                 match run::setup_name_from_unit(&svc_cfg.unit) {
                     Some(setup) => match vram::load_spec_raw(&setup) {
                         Ok(spec) => (
                             Some(setup),
                             spec.flags.ctx_size,
+                            spec.flags.parallel,
                             None,
                             Some(spec.server.port),
                         ),
-                        Err(e) => (Some(setup), None, Some(format!("setup file: {e}")), None),
+                        Err(e) => (
+                            Some(setup),
+                            None,
+                            None,
+                            Some(format!("setup file: {e}")),
+                            None,
+                        ),
                     },
-                    None => (None, None, None, None),
+                    None => (None, None, None, None, None),
                 };
             services.push(ServiceInfo {
                 name,
                 config: svc_cfg,
                 controller,
-                state,
-                healthy,
+                // Filled in by the first background poll cycle — the window
+                // must not block on systemctl + health probes at startup.
+                state: ServiceState::Unknown,
+                healthy: false,
                 loading: false,
                 setup_name,
                 ctx_value,
+                parallel_value,
+                ctx_live: ctx_value.unwrap_or(vram::MIN_CTX),
+                parallel_live: parallel_value.unwrap_or(4),
                 ctx_estimate: None,
                 ctx_note,
                 port,
             });
         }
-        let (_tx, estimates_rx) = std::sync::mpsc::channel();
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let (poll_trigger_tx, poll_trigger_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             services,
-            last_poll: Instant::now(),
             confirm_action: None,
             pending_action: None,
             selected_log_service: None,
             last_error: None,
             gpu_free_mib: None,
-            estimates_rx,
-            estimating: false,
+            poll_rx,
+            poll_trigger_tx,
             parallel: false,
+            log_galley: None,
         };
         app.selected_log_service = app.services.first().map(|s| s.name.clone());
-        // First estimate runs in the background too: parsing a real model
-        // header takes ~0.7 s, which we don't want on top of window startup.
-        // The slider shows the fallback max until the batch lands.
-        app.spawn_estimate_refresh();
+        // The poller's first cycle runs immediately: it fills in the service
+        // states, the "GPU free" readout, and the context estimates (the
+        // slider shows the fallback max until the first batch lands).
+        app.spawn_poller(poll_tx, poll_trigger_rx);
         if let Some(unit) = app.selected_log_service.as_ref().and_then(|n| {
             app.services
                 .iter()
@@ -146,61 +183,126 @@ impl App {
         Ok(app)
     }
 
-    fn poll(&mut self) {
-        for svc in &mut self.services {
-            let prev_state = svc.state.clone();
-            let (s, h) = svc.controller.combined_state();
-            svc.state = s;
-            svc.healthy = h;
-
-            if prev_state != svc.state {
-                let title = "Service state changed";
-                let body = format!("{} is now {:?}", svc.config.display_name, svc.state);
-                svc.controller.notify(title, &body);
-            }
-        }
-        // Always recompute the context estimates, not just on state
-        // changes: free VRAM moves without a state transition (a stopped
-        // model releases its VRAM a few seconds *after* the state flips
-        // to Inactive, other GPU processes come and go), and the slider
-        // max + "GPU free" readout must track that.
-        self.spawn_estimate_refresh();
-        self.last_poll = Instant::now();
-    }
-
-    /// Re-read free VRAM and refresh the context estimates off the UI
-    /// thread: nvidia-smi plus the setup TOML/GGUF reads must not block the
-    /// window (a real GGUF header parse alone is ~0.7 s). Results are
-    /// delivered via [`App::estimates_rx`] and applied on the next frame.
-    fn spawn_estimate_refresh(&mut self) {
-        if self.estimating {
-            return;
-        }
+    /// Background poller: every 2 s (or immediately when the UI sends a
+    /// trigger) re-queries every service's state (systemctl + health probe),
+    /// the free GPU VRAM, and all context estimates — off the UI thread,
+    /// because a per-service health probe can block for seconds when a
+    /// server is half-dead, and that used to freeze the window. State-change
+    /// notifications fire from here.
+    ///
+    /// `ServiceController` is stateless (config + logger), so the poller
+    /// works on clones; the GUI's own copies handle start/stop.
+    fn spawn_poller(
+        &self,
+        poll_tx: std::sync::mpsc::Sender<PollBatch>,
+        trigger_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        let services: Vec<(String, String, ServiceController)> = self
+            .services
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.config.display_name.clone(),
+                    s.controller.clone(),
+                )
+            })
+            .collect();
         let setups: Vec<String> = self
             .services
             .iter()
             .filter_map(|s| s.setup_name.clone())
             .collect();
-        if setups.is_empty() {
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.estimates_rx = rx;
-        self.estimating = true;
-        std::thread::spawn(move || {
-            let free = vram::query_free_vram_mib().ok();
-            let mut results = Vec::new();
-            for setup in &setups {
-                results.push((setup.clone(), vram::estimate_for_setup(setup, free)));
-            }
-            let _ = tx.send(EstimatesBatch { free, results });
-        });
+        std::thread::Builder::new()
+            .name("llm-server-poller".into())
+            .spawn(move || {
+                // First observation: record without notifying.
+                let mut prev_states: Option<Vec<(String, ServiceState)>> = None;
+                loop {
+                    // Estimates first: nvidia-smi + setup/GGUF reads are
+                    // fast, while the state probes below (systemctl +
+                    // health, up to ~10 s per half-dead service) must not
+                    // delay them. A slider save triggers this cycle, so the
+                    // slider max reacts within a frame instead of waiting
+                    // out every probe.
+                    //
+                    // Always recompute, not just on state changes: free
+                    // VRAM moves without a state transition (a stopped model
+                    // releases its VRAM a few seconds *after* the state
+                    // flips to Inactive, other GPU processes come and go),
+                    // and the slider max + "GPU free" readout must track
+                    // that.
+                    let free = vram::query_free_vram_mib().ok();
+                    let estimates = setups
+                        .iter()
+                        .map(|s| (s.clone(), vram::estimate_for_setup(s, free)))
+                        .collect();
+                    // The UI is gone if the receiver was dropped — nothing
+                    // left to report to.
+                    if poll_tx
+                        .send(PollBatch {
+                            states: Vec::new(),
+                            free,
+                            estimates,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let mut states = Vec::with_capacity(services.len());
+                    for (name, display, controller) in &services {
+                        let (s, h) = controller.combined_state();
+                        if let Some(prev) = &prev_states {
+                            if prev
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .is_some_and(|(_, p)| p != &s)
+                            {
+                                controller.notify(
+                                    "Service state changed",
+                                    &format!("{display} is now {s:?}"),
+                                );
+                            }
+                        }
+                        states.push((name.clone(), s, h));
+                    }
+                    prev_states = Some(
+                        states
+                            .iter()
+                            .map(|(n, s, _)| (n.clone(), s.clone()))
+                            .collect(),
+                    );
+                    // Second half of the cycle: the states batch re-sends
+                    // the free-VRAM value taken above (no re-query) so the
+                    // UI's readout never goes stale between the two.
+                    if poll_tx
+                        .send(PollBatch {
+                            states,
+                            free,
+                            estimates: Vec::new(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    // Sleep until the next 2 s tick, or wake early for a
+                    // trigger (Refresh button, a saved slider value).
+                    let _ = trigger_rx.recv_timeout(Duration::from_secs(2));
+                }
+            })
+            .ok();
     }
 
-    /// Apply a finished background estimate batch to the services.
-    fn apply_estimates(&mut self, batch: EstimatesBatch) {
+    /// Apply one finished poll cycle to the services.
+    fn apply_poll(&mut self, batch: PollBatch) {
         self.gpu_free_mib = batch.free;
-        for (setup, res) in &batch.results {
+        for (name, state, healthy) in batch.states {
+            if let Some(svc) = self.services.iter_mut().find(|s| s.name == name) {
+                svc.state = state;
+                svc.healthy = healthy;
+            }
+        }
+        for (setup, res) in batch.estimates {
             let Some(svc) = self
                 .services
                 .iter_mut()
@@ -215,35 +317,25 @@ impl App {
                     } else {
                         Some(est.warnings.join("; "))
                     };
-                    svc.ctx_estimate = Some(est.clone());
+                    svc.ctx_estimate = Some(est);
                 }
                 Err(e) => {
                     svc.ctx_estimate = None;
-                    svc.ctx_note = Some(e.clone());
+                    svc.ctx_note = Some(e);
                 }
             }
         }
     }
 
-    /// Drain finished background estimate batches (non-blocking) and clear
-    /// the in-flight flag when the worker has finished.
-    fn drain_estimates(&mut self) {
+    /// Drain finished poll cycles (non-blocking). Returns true if anything
+    /// was applied, so the caller can request an immediate repaint.
+    fn drain_poll(&mut self) -> bool {
         let mut landed = false;
-        while let Ok(batch) = self.estimates_rx.try_recv() {
-            self.apply_estimates(batch);
+        while let Ok(batch) = self.poll_rx.try_recv() {
+            self.apply_poll(batch);
             landed = true;
         }
-        // The worker is done if a batch landed, or the channel is closed
-        // (its sender dropped: the thread finished — or panicked before
-        // sending, in which case the next poll simply re-spawns it).
-        if landed
-            || matches!(
-                self.estimates_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Disconnected)
-            )
-        {
-            self.estimating = false;
-        }
+        landed
     }
 
     fn perform_action(&mut self, action: &ConfirmAction) -> Result<(), String> {
@@ -444,8 +536,11 @@ fn fetch_logs_static(unit: &str) -> String {
 
 impl App {
     fn ui(&mut self, ctx: &Context) {
-        // Apply VRAM/estimate results computed on the background thread.
-        self.drain_estimates();
+        // Apply service states / VRAM / estimates computed on the poller
+        // thread; repaint immediately when a batch lands.
+        if self.drain_poll() {
+            ctx.request_repaint();
+        }
 
         // Process pending action
         if let Some(action) = self.pending_action.take() {
@@ -463,14 +558,13 @@ impl App {
             .resizable(true)
             .show(ctx, |ui| self.log_panel(ui));
 
-        let mut refresh_now = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("LLM Server Indicator");
-                // Manual refresh: immediately re-poll service state +
-                // free VRAM instead of waiting for the 2 s auto-poll.
+                // Manual refresh: wake the poller for an immediate state +
+                // estimate cycle instead of waiting for the 2 s tick.
                 if ui.button("Refresh").clicked() {
-                    refresh_now = true;
+                    let _ = self.poll_trigger_tx.send(());
                 }
                 let parallel_resp = ui.checkbox(&mut self.parallel, "Parallel");
                 parallel_resp.on_hover_text(
@@ -497,14 +591,17 @@ impl App {
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for svc in &mut self.services {
-                    Self::service_card(ui, svc, &mut self.confirm_action, &mut self.last_error);
+                    Self::service_card(
+                        ui,
+                        svc,
+                        &mut self.confirm_action,
+                        &mut self.last_error,
+                        &self.poll_trigger_tx,
+                    );
                     ui.add_space(10.0);
                 }
             });
         });
-        if refresh_now {
-            self.poll();
-        }
 
         // Confirm dialog
         if let Some(action) = self.confirm_action.clone() {
@@ -563,6 +660,7 @@ impl App {
         svc: &mut ServiceInfo,
         confirm_action: &mut Option<ConfirmAction>,
         last_error: &mut Option<String>,
+        poll_trigger: &std::sync::mpsc::Sender<()>,
     ) {
         let color = state_color(&svc.state, svc.healthy);
         egui::Frame::group(ui.style())
@@ -611,15 +709,92 @@ impl App {
                         .as_ref()
                         .map(|e| e.max_ctx.max(vram::MIN_CTX))
                         .unwrap_or(vram::FALLBACK_MAX_CTX);
+                    // --- Context-window slider ---
+                    // The slider binds to a persistent live value (not a
+                    // per-frame local): the value is saved once, when the
+                    // pointer is no longer down. With a local, a release
+                    // that still counts as a drag frame would be skipped
+                    // and the next frame's fresh local would snap the
+                    // slider back to the saved value — the edit was lost.
                     let before = svc
                         .ctx_value
                         .unwrap_or(vram::MIN_CTX)
                         .clamp(vram::MIN_CTX, max);
-                    let mut val = before;
+                    let mut shown = before;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("context").strong());
-                        ui.add(egui::Slider::new(&mut val, vram::MIN_CTX..=max).text("ctx"));
-                        ui.label(RichText::new(thousands(val)).monospace().strong());
+                        if locked {
+                            ui.add_enabled(
+                                false,
+                                egui::Slider::new(&mut shown, vram::MIN_CTX..=max).text("ctx"),
+                            );
+                        } else {
+                            svc.ctx_live = svc.ctx_live.clamp(vram::MIN_CTX, max);
+                            let resp = ui.add(
+                                egui::Slider::new(&mut svc.ctx_live, vram::MIN_CTX..=max)
+                                    .text("ctx"),
+                            );
+                            shown = svc.ctx_live;
+                            if !resp.is_pointer_button_down_on() && svc.ctx_live != before {
+                                match vram::update_ctx_size(&setup_name, svc.ctx_live) {
+                                    Ok(()) => {
+                                        svc.ctx_value = Some(svc.ctx_live);
+                                        let _ = poll_trigger.send(());
+                                    }
+                                    Err(e) => {
+                                        *last_error = Some(format!(
+                                            "Failed to save context {}: {e}",
+                                            thousands(svc.ctx_live)
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        ui.label(RichText::new(thousands(shown)).monospace().strong());
+                        if locked {
+                            ui.label(RichText::new("locked while running").weak().small());
+                        }
+                    });
+                    // --- Parallel slots ---
+                    // Unset = the server's auto default (this build: 4
+                    // unified slots → 4× the -c KV cost); the readout shows
+                    // that effective value. Dragging writes flags.parallel.
+                    // Same persistent-live-value save pattern as the ctx
+                    // slider above.
+                    let p_before = svc.parallel_value.unwrap_or(4);
+                    let mut p_shown = p_before;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("parallel").strong());
+                        if locked {
+                            ui.add_enabled(
+                                false,
+                                egui::Slider::new(&mut p_shown, 1..=64).text("slots"),
+                            );
+                        } else {
+                            svc.parallel_live = svc.parallel_live.clamp(1, 64);
+                            let resp = ui.add(
+                                egui::Slider::new(&mut svc.parallel_live, 1..=64).text("slots"),
+                            );
+                            p_shown = svc.parallel_live;
+                            if !resp.is_pointer_button_down_on() && svc.parallel_live != p_before {
+                                match vram::update_parallel(&setup_name, svc.parallel_live) {
+                                    Ok(()) => {
+                                        svc.parallel_value = Some(svc.parallel_live);
+                                        let _ = poll_trigger.send(());
+                                    }
+                                    Err(e) => {
+                                        *last_error = Some(format!(
+                                            "Failed to save parallel {}: {e}",
+                                            svc.parallel_live
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        ui.label(RichText::new(p_shown.to_string()).monospace().strong());
+                        if svc.parallel_value.is_none() {
+                            ui.label(RichText::new("auto = 4 slots, 4× KV").weak().small());
+                        }
                         if locked {
                             ui.label(RichText::new("locked while running").weak().small());
                         }
@@ -628,11 +803,25 @@ impl App {
                         ui.add_space(12.0);
                         match &est {
                             Some(e) if e.estimated => {
+                                let slots = if e.kv_slots > 1 {
+                                    format!(", {}× slots", e.kv_slots)
+                                } else {
+                                    String::new()
+                                };
+                                let reserve = if e.compute_reserve_mib > 0 {
+                                    format!(
+                                        " − {:.1} GiB compute",
+                                        e.compute_reserve_mib as f64 / 1024.0
+                                    )
+                                } else {
+                                    String::new()
+                                };
                                 ui.label(
                                     RichText::new(format!(
-                                    "max ≈ {}  (free {:.1} GiB − 1 GiB safety − {:.1} GiB weights)",
+                                    "max ≈ {}  (free {:.1} GiB − {:.1} GiB safety{reserve} − {:.1} GiB weights, 10% pad{slots})",
                                     thousands(e.max_ctx),
                                     e.free_vram_mib.unwrap_or(0) as f64 / 1024.0,
+                                    vram::SAFETY_MARGIN_MIB as f64 / 1024.0,
                                     e.weights_on_gpu_mib as f64 / 1024.0
                                 ))
                                     .small()
@@ -665,15 +854,6 @@ impl App {
                             );
                         }
                     });
-                    if val != before && !locked {
-                        match vram::update_ctx_size(&setup_name, val) {
-                            Ok(()) => svc.ctx_value = Some(val),
-                            Err(e) => {
-                                *last_error =
-                                    Some(format!("Failed to save context {}: {e}", thousands(val)))
-                            }
-                        }
-                    }
                 }
 
                 // --- Controls ---
@@ -761,7 +941,43 @@ impl App {
         egui::ScrollArea::both()
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.label(RichText::new(text).monospace().size(11.5));
+                // Cache the laid-out galley: egui has no content-keyed text
+                // cache, so a plain label would re-run text layout on ~200
+                // monospace lines every single frame (the main source of
+                // drag/input lag in this window). Re-layout only happens
+                // when the journal text or the panel width changes.
+                let width = ui.available_width();
+                let unit_key = unit.clone().unwrap_or_default();
+                let reuse = self
+                    .log_galley
+                    .as_ref()
+                    .filter(|c| {
+                        c.unit == unit_key && c.text == text && (c.width - width).abs() < 1.0
+                    })
+                    .map(|c| c.galley.clone());
+                let galley = match reuse {
+                    Some(g) => g,
+                    None => {
+                        // Same layout a plain label would get: monospace
+                        // 11.5, word-wrapping at the panel width.
+                        let job = LayoutJob::simple(
+                            text.clone(),
+                            FontId::monospace(11.5),
+                            ui.visuals().text_color(),
+                            width,
+                        );
+                        let g = ui.painter().layout_job(job);
+                        self.log_galley = Some(LogGalley {
+                            unit: unit_key,
+                            text: text.clone(),
+                            width,
+                            galley: g.clone(),
+                        });
+                        g
+                    }
+                };
+                let (resp, painter) = ui.allocate_painter(galley.size(), Sense::hover());
+                painter.galley(resp.rect.min, galley, ui.visuals().text_color());
             });
     }
 }
@@ -770,11 +986,9 @@ impl App {
 /// OpenGL context, and the paint pass.
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // Poll service state at most every 2 s and keep the window alive by
-        // scheduling the next repaint; user interaction repaints on its own.
-        if self.last_poll.elapsed() >= Duration::from_secs(2) {
-            self.poll();
-        }
+        // Service states and estimates are polled on a background thread
+        // (see `spawn_poller`); keep the window alive by scheduling the next
+        // repaint — user interaction repaints on its own.
         self.ui(ctx);
         ctx.request_repaint_after(Duration::from_secs(2));
     }
@@ -795,21 +1009,34 @@ pub fn run_gui() -> Result<(), String> {
         "LLM Server Indicator",
         options,
         // Config errors are surfaced in the UI (via `last_error`) rather than
-        // aborting startup, so the user still sees the window.
+        // aborting startup, so the user still sees the window (the poller
+        // keeps the "GPU free" readout alive even with no services).
+        // Note: `App::load()` already spawns its poller; only the fallback
+        // path below needs its own channels (a second poller here used to
+        // double every 2 s of systemctl/health work at startup).
         Box::new(|_| {
-            let (_tx, estimates_rx) = std::sync::mpsc::channel();
-            Box::new(App::load().unwrap_or_else(|e| App {
-                services: Vec::new(),
-                last_poll: Instant::now(),
-                confirm_action: None,
-                pending_action: None,
-                selected_log_service: None,
-                last_error: Some(e),
-                gpu_free_mib: None,
-                estimates_rx,
-                estimating: false,
-                parallel: false,
-            }))
+            let app = match App::load() {
+                Ok(app) => app,
+                Err(e) => {
+                    let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+                    let (poll_trigger_tx, poll_trigger_rx) = std::sync::mpsc::channel();
+                    let app = App {
+                        services: Vec::new(),
+                        confirm_action: None,
+                        pending_action: None,
+                        selected_log_service: None,
+                        last_error: Some(e),
+                        gpu_free_mib: None,
+                        poll_rx,
+                        poll_trigger_tx,
+                        parallel: false,
+                        log_galley: None,
+                    };
+                    app.spawn_poller(poll_tx, poll_trigger_rx);
+                    app
+                }
+            };
+            Box::new(app)
         }),
     )
     .map_err(|e| format!("Failed to run GUI: {}", e))
@@ -837,6 +1064,9 @@ mod tests {
             loading: false,
             setup_name: Some(name.into()),
             ctx_value: None,
+            parallel_value: None,
+            ctx_live: vram::MIN_CTX,
+            parallel_live: 4,
             ctx_estimate: None,
             ctx_note: None,
             port,
@@ -844,22 +1074,23 @@ mod tests {
     }
 
     fn test_app(parallel: bool) -> App {
-        let (_tx, estimates_rx) = std::sync::mpsc::channel();
+        let (_poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let (poll_trigger_tx, _poll_trigger_rx) = std::sync::mpsc::channel();
         App {
             services: vec![
                 make_info("a", ServiceState::Active, Some(8080)),
                 make_info("b", ServiceState::Inactive, Some(8080)),
                 make_info("c", ServiceState::Inactive, Some(9090)),
             ],
-            last_poll: Instant::now(),
             confirm_action: None,
             pending_action: None,
             selected_log_service: None,
             last_error: None,
             gpu_free_mib: None,
-            estimates_rx,
-            estimating: false,
+            poll_rx,
+            poll_trigger_tx,
             parallel,
+            log_galley: None,
         }
     }
 

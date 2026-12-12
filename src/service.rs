@@ -48,6 +48,7 @@ pub enum ServiceError {
     Health(String),
 }
 
+#[derive(Debug, Clone)]
 pub struct ServiceController {
     pub service_config: ServiceConfig,
     pub logger: Option<String>,
@@ -416,6 +417,20 @@ mod tests {
         // Should return false quickly without panicking
         let result = controller.health();
         assert!(!result);
+    }
+
+    /// The GUI's poller thread and the UI thread (a start/stop click) can
+    /// both drive `HEALTH_RUNTIME.block_on` at the same time — prove that
+    /// concurrent block_on on the shared current-thread runtime is safe.
+    /// Loops so the short probes overlap for sure.
+    #[test]
+    fn test_health_concurrent_block_on() {
+        let c1 = ServiceController::new(make_cfg("a.service", "A", "http://127.0.0.1:1"), None);
+        let c2 = ServiceController::new(make_cfg("b.service", "B", "http://127.0.0.1:1"), None);
+        let h1 = std::thread::spawn(move || (0..50).all(|_| !c1.health()));
+        let h2 = std::thread::spawn(move || (0..50).all(|_| !c2.health()));
+        assert!(h1.join().unwrap());
+        assert!(h2.join().unwrap());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::time::Duration;
 
-use crate::config::{load_config, Config};
+use crate::config::{Config, load_config};
 use crate::lock::ProcessLock;
 use crate::service::{ServiceController, ServiceState};
 
@@ -24,6 +24,7 @@ Use --json for machine-readable output suitable for Waybar custom modules.",
   llm-server-ctl status --service muse --json
   llm-server-ctl status --all --json
   llm-server-ctl start --service muse --wait --timeout 300
+  llm-server-ctl start --service inkling --parallel 1
   llm-server-ctl stop --all
   llm-server-ctl activate --service qwen
   llm-server-ctl services
@@ -83,6 +84,11 @@ pub enum Commands {
         /// Seconds to wait for health when using --wait (default: 300)
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Parallel slots for this start (llama-server --parallel / -np).
+        /// Persists flags.parallel in the setup file before starting; omit
+        /// to keep the setup's value (or the server's auto default).
+        #[arg(long, visible_alias = "np", value_parser = clap::value_parser!(u32).range(1..))]
+        parallel: Option<u32>,
     },
 
     /// Stop a service via sudo systemctl
@@ -254,7 +260,11 @@ pub fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Status { .. } => handle_status(&cli),
-        Commands::Start { wait, timeout } => handle_start(&cli, wait, timeout),
+        Commands::Start {
+            wait,
+            timeout,
+            parallel,
+        } => handle_start(&cli, wait, timeout, parallel),
         Commands::Stop { .. } => handle_stop(&cli),
         Commands::Toggle => handle_toggle(&cli),
         Commands::Activate { no_wait, timeout } => handle_activate(&cli, no_wait, timeout),
@@ -362,13 +372,28 @@ fn handle_aggregate_status(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_start(cli: &Cli, wait: bool, timeout: u64) -> Result<(), String> {
+fn handle_start(cli: &Cli, wait: bool, timeout: u64, parallel: Option<u32>) -> Result<(), String> {
     let service_name = cli
         .service
         .as_deref()
         .ok_or_else(|| "Missing required --service argument for start".to_string())?;
     validate_service_name(service_name)?;
     let controller = get_controller(service_name)?;
+    if let Some(n) = parallel {
+        let setup =
+            crate::run::setup_name_from_unit(&controller.service_config.unit).ok_or_else(|| {
+                format!(
+                    "service '{}' uses unit {} which has no setup file; cannot set parallel slots",
+                    service_name, controller.service_config.unit
+                )
+            })?;
+        // Serialize against the GUI (which holds the same lock while
+        // starting services and saving ctx values) so the setup write and
+        // the start don't interleave with a concurrent start/stop.
+        let _lock = ProcessLock::acquire().map_err(|e| format!("start: {e}"))?;
+        crate::vram::update_parallel(&setup, n)
+            .map_err(|e| format!("Failed to set parallel slots for '{}': {e}", setup))?;
+    }
     controller
         .start()
         .map_err(|e| format!("Failed to start service: {:?}", e))?;
@@ -1441,7 +1466,8 @@ mod tests {
             args.command,
             Commands::Start {
                 wait: true,
-                timeout: 5
+                timeout: 5,
+                ..
             }
         ));
         assert_eq!(args.service.as_deref(), Some("y"));
@@ -1451,7 +1477,8 @@ mod tests {
             args.command,
             Commands::Start {
                 wait: false,
-                timeout: 300
+                timeout: 300,
+                ..
             }
         ));
     }
@@ -1465,6 +1492,87 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_cli_parsing_start_parallel() {
+        let args = Cli::parse_from(&["prog", "start", "--service", "muse", "--parallel", "1"]);
+        assert!(matches!(
+            &args.command,
+            Commands::Start {
+                parallel: Some(1),
+                ..
+            }
+        ));
+        // -np-style alias
+        let args = Cli::parse_from(&["prog", "start", "--service", "muse", "--np", "2"]);
+        assert!(matches!(
+            &args.command,
+            Commands::Start {
+                parallel: Some(2),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(&["prog", "start", "--service", "muse", "--parallel", "0"])
+                .is_err(),
+            "--parallel 0 must be rejected"
+        );
+        // omitted → keep the setup's value
+        let args = Cli::parse_from(&["prog", "start", "--service", "muse"]);
+        assert!(matches!(
+            &args.command,
+            Commands::Start { parallel: None, .. }
+        ));
+    }
+
+    /// `start --parallel` must persist `flags.parallel` into the setup file
+    /// before starting. The fixture config's unit is fake, so `systemctl
+    /// start` itself fails — that's fine, the assertion is on the file.
+    /// The lock is deliberately NOT held here: the handler must acquire it
+    /// to do the write.
+    #[test]
+    fn test_start_parallel_persists_setup_value() {
+        let _mutex = crate::test_support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir_in(&test_scratch_base()).expect("tempdir");
+        let xdg = dir.path();
+        std::fs::create_dir_all(xdg.join("llm-server-indicator")).expect("mkdir");
+        std::fs::write(
+            xdg.join("llm-server-indicator/config.toml"),
+            r#"[services.muse]
+unit = "llm-server@locktest-fake.service"
+display_name = "LockTest"
+health_url = "http://127.0.0.1:1/health"
+group = "default"
+"#,
+        )
+        .expect("write fixture config");
+        let setups = xdg.join("setups");
+        std::fs::create_dir_all(&setups).expect("mkdir setups");
+        std::fs::write(
+            setups.join("locktest-fake.toml"),
+            "[server]\nbinary = \"/bin/llama-server\"\nport = 8080\n\n[model]\nmain = \"/models/x.gguf\"\n",
+        )
+        .expect("write setup");
+        let lock_path = xdg.join("llm-server-ctl.lock");
+        let _env_lock = EnvSetGuard::set("LLM_SERVER_CTL_LOCK_PATH", &lock_path);
+        let _env_config = EnvSetGuard::set("XDG_CONFIG_HOME", xdg);
+        let _env_setups = EnvSetGuard::set("LLM_SERVER_INDICATOR_SETUPS_DIR", &setups);
+
+        let cli = Cli::parse_from([
+            "llm-server-ctl",
+            "start",
+            "--service",
+            "muse",
+            "--parallel",
+            "3",
+        ]);
+        let _result = handle_start(&cli, false, 300, Some(3));
+        // The start itself fails (fake unit) — the setup write is the point.
+        let out = std::fs::read_to_string(setups.join("locktest-fake.toml")).expect("read setup");
+        assert!(out.contains("parallel = 3"), "setup file: {out}");
+    }
+
     /// Shared setup for the lock-wiring tests (activate / stop --all /
     /// toggle).
     ///
@@ -1472,14 +1580,18 @@ mod tests {
     ///   the test holds, so the handler under test can never contend with
     ///   the real lock at the user's XDG state dir.
     /// - `XDG_CONFIG_HOME` points at a fixture whose only service uses a
-    ///   unit that does not exist. This matters: in sandboxed environments
-    ///   the test lock file can be deleted out from under the held flock
-    ///   (`flock` only contends on the same inode), letting the handler
-    ///   acquire a fresh lock and proceed. The old tests then loaded the
-    ///   *real* user config and ran `systemctl stop`/`start` on the *real*
-    ///   units — which stopped the real LLM server. With the fixture, the
-    ///   worst case is `systemctl` calls on a non-existent unit (which
-    ///   fail) and no health probe (an inactive unit is never probed).
+    ///   unit that does not exist. This matters: `flock` only contends on
+    ///   the same inode, so if the handler ever acquires a lock on a
+    ///   *different* file than the one the test holds (a stale lock path in
+    ///   the env, a lock file that was replaced), it will proceed to real
+    ///   `systemctl` calls. The old tests then loaded the *real* user
+    ///   config and ran `systemctl stop`/`start` on the *real* units —
+    ///   which stopped the real LLM server. (This was actually observed:
+    ///   `open_lock_file` once passed a non-NUL-terminated path to
+    ///   `libc::open`, creating the lock under a garbage-suffixed name and
+    ///   silently defeating the contention.) With the fixture, the worst
+    ///   case is `systemctl` calls on a non-existent unit (which fail) and
+    ///   no health probe (an inactive unit is never probed).
     struct LockTestSetup {
         #[cfg_attr(not(unix), allow(dead_code))]
         lock_path: std::path::PathBuf,

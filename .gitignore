@@ -7,3 +7,7 @@ PLAN.md
 PLAN_DETAILED.md
 PLAN_V2.md
 test_report.md
+# throwaway debugging scripts
+_scratch_*.py
+inkling-probe*.sh
+inkling-test.sh
